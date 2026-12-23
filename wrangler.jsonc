@@ -13,8 +13,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "cloudcart",
-      "database_id": "3ee15198-1fe3-44e3-a20d-b4822f7065cc",
+      "database_name": "nikopaw-db",
+      "database_id": "65fb58fd-cd7b-4c03-8033-5c9671f17f2c",
       "migrations_dir": "migrations"
     }
   ],
@@ -23,7 +23,7 @@
   },
   "vars": {
     "APP_ENV": "production",
-    "STORE_NAME": "CartBase",
+    "STORE_NAME": "TheNikoPaw",
     "STORE_CURRENCY": "USD",
     "STORE_TIMEZONE": "UTC"
   },
