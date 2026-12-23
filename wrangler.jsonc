@@ -23,7 +23,7 @@
   },
   "vars": {
     "APP_ENV": "production",
-    "STORE_NAME": "TheNikoPaw",
+    "STORE_NAME": "NikoPaw",
     "STORE_CURRENCY": "USD",
     "STORE_TIMEZONE": "UTC"
   },
