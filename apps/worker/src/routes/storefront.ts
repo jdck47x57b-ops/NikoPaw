@@ -79,6 +79,26 @@ async function sendPage(
   return c.html(html, page.status as 200);
 }
 
+async function settleZeroOrder(
+  runtime: StorefrontRuntime,
+  orderId: string,
+  pluginId: string,
+  totalCents: number,
+  currency: string,
+): Promise<void> {
+  const now = nowIso();
+  await runtime.db.run(
+    `UPDATE orders SET status = 'paid', payment_status = 'paid', updated_at = ? WHERE id = ?`,
+    [now, orderId],
+  );
+  await runtime.db.run(
+    `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
+       provider_status, metadata_json, created_at, updated_at, paid_at)
+     VALUES (?, ?, ?, NULL, 'paid', ?, ?, 'zero_total_free', '{}', ?, ?, ?)`,
+    [newId("txn"), orderId, pluginId, totalCents, currency, now, now, now],
+  );
+}
+
 async function storefrontFor(c: Context<AppContext>) {
   const runtime = await loadStorefrontRuntime(c);
   const token = cartTokenFromRequest(c.req.raw);
@@ -205,19 +225,12 @@ storefrontRoutes.post("/api/payments/stripe/intent", async (c) => {
     }
 
     if (created.order.total_cents <= 0) {
-      const now = nowIso();
-      await runtime.db.run(
-        `UPDATE orders SET status = 'paid', payment_status = 'paid', updated_at = ? WHERE id = ?`,
-        [now, created.order.id],
-      );
-      await runtime.db.run(
-        `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
-           provider_status, metadata_json, created_at, updated_at, paid_at)
-         VALUES (?, ?, 'stripe', NULL, 'paid', ?, ?, 'zero_total_free', '{}', ?, ?, ?)`,
-        [
-          newId("txn"), created.order.id,
-          created.order.total_cents, created.order.currency, now, now, now,
-        ],
+      await settleZeroOrder(
+        runtime,
+        created.order.id,
+        "stripe",
+        created.order.total_cents,
+        created.order.currency,
       );
       return c.json({
         ok: true,
@@ -347,19 +360,12 @@ storefrontRoutes.post("/checkout", async (c) => {
 
     let redirectUrl = created.redirectUrl;
     if (created.order.total_cents <= 0) {
-      const now = nowIso();
-      await runtime.db.run(
-        `UPDATE orders SET status = 'paid', payment_status = 'paid', updated_at = ? WHERE id = ?`,
-        [now, created.order.id],
-      );
-      await runtime.db.run(
-        `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
-           provider_status, metadata_json, created_at, updated_at, paid_at)
-         VALUES (?, ?, ?, NULL, 'paid', ?, ?, 'zero_total_free', '{}', ?, ?, ?)`,
-        [
-          newId("txn"), created.order.id, paymentMethod,
-          created.order.total_cents, created.order.currency, now, now, now,
-        ],
+      await settleZeroOrder(
+        runtime,
+        created.order.id,
+        paymentMethod,
+        created.order.total_cents,
+        created.order.currency,
       );
       redirectUrl = `${created.redirectUrl}?payment=success`;
     } else if (paymentPlugin) {
@@ -378,7 +384,6 @@ storefrontRoutes.post("/checkout", async (c) => {
           config: paymentConfig,
           request: c.req.raw,
         });
-        const intentResult = result as unknown as StripeIntentCheckoutResult;
         if (result.type === "redirect") {
           const now = nowIso();
           await runtime.db.run(
@@ -391,20 +396,8 @@ storefrontRoutes.post("/checkout", async (c) => {
             ],
           );
           redirectUrl = result.url;
-        } else if (intentResult.type === "client_secret") {
-          const now = nowIso();
-          await runtime.db.run(
-            `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
-               provider_status, metadata_json, created_at, updated_at, paid_at)
-             VALUES (?, ?, ?, ?, 'pending', ?, ?, 'intent_created', '{}', ?, ?, NULL)`,
-            [
-              newId("txn"), created.order.id, paymentMethod, intentResult.providerTransactionId ?? null,
-              created.order.total_cents, created.order.currency, now, now,
-            ],
-          );
-          redirectUrl = `${created.redirectUrl}?payment=pending`;
         } else {
-          redirectUrl = `${created.redirectUrl}?payment=pending`;
+          redirectUrl = `${created.redirectUrl}?payment=error`;
         }
       } catch (providerError) {
         console.error(JSON.stringify({
