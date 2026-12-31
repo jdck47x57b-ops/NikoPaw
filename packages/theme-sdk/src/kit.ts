@@ -986,6 +986,10 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
                 })
                 .then(function (r) { return r.json(); })
                 .then(function (res) {
+                  if (res && res.ok && res.freeOrder && res.returnUrl) {
+                    window.location.href = res.returnUrl + "?payment=success";
+                    return;
+                  }
                   if (!res || !res.ok || !res.clientSecret || !res.publishableKey) {
                     throw new Error((res && res.error) || "Could not start Stripe payment.");
                   }

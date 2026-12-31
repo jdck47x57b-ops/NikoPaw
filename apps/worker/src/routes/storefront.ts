@@ -204,6 +204,31 @@ storefrontRoutes.post("/api/payments/stripe/intent", async (c) => {
       }));
     }
 
+    if (created.order.total_cents <= 0) {
+      const now = nowIso();
+      await runtime.db.run(
+        `UPDATE orders SET status = 'paid', payment_status = 'paid', updated_at = ? WHERE id = ?`,
+        [now, created.order.id],
+      );
+      await runtime.db.run(
+        `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
+           provider_status, metadata_json, created_at, updated_at, paid_at)
+         VALUES (?, ?, 'stripe', NULL, 'paid', ?, ?, 'zero_total_free', '{}', ?, ?, ?)`,
+        [
+          newId("txn"), created.order.id,
+          created.order.total_cents, created.order.currency, now, now, now,
+        ],
+      );
+      return c.json({
+        ok: true,
+        freeOrder: true,
+        orderId: created.order.id,
+        orderNumber: created.order.order_number,
+        accessToken: created.accessToken,
+        returnUrl: `${runtime.origin}/orders/${created.accessToken}`,
+      });
+    }
+
     const detail = await getOrderDetail(runtime.db, created.order.id);
     const snapshot = orderSnapshot(detail);
     if (!snapshot) throw new Error("Order detail is unavailable.");
@@ -321,7 +346,23 @@ storefrontRoutes.post("/checkout", async (c) => {
     }
 
     let redirectUrl = created.redirectUrl;
-    if (paymentPlugin) {
+    if (created.order.total_cents <= 0) {
+      const now = nowIso();
+      await runtime.db.run(
+        `UPDATE orders SET status = 'paid', payment_status = 'paid', updated_at = ? WHERE id = ?`,
+        [now, created.order.id],
+      );
+      await runtime.db.run(
+        `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
+           provider_status, metadata_json, created_at, updated_at, paid_at)
+         VALUES (?, ?, ?, NULL, 'paid', ?, ?, 'zero_total_free', '{}', ?, ?, ?)`,
+        [
+          newId("txn"), created.order.id, paymentMethod,
+          created.order.total_cents, created.order.currency, now, now, now,
+        ],
+      );
+      redirectUrl = `${created.redirectUrl}?payment=success`;
+    } else if (paymentPlugin) {
       try {
         const detail = await getOrderDetail(runtime.db, created.order.id);
         const snapshot = orderSnapshot(detail);
