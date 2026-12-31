@@ -45,7 +45,9 @@ function frameOrigin(value: string, allowInsecure: boolean): string | null {
 
 export function securityHeaders(options: SecurityHeaderOptions = {}): Record<string, string> {
   const styleSrc = options.allowInlineStyles === false ? "'self'" : "'self' 'unsafe-inline'";
-  const scriptSrc = options.allowInlineScripts === false ? "'self'" : "'self' 'unsafe-inline'";
+  const scriptSrc = options.allowInlineScripts === false
+    ? "'self' https://js.stripe.com"
+    : "'self' 'unsafe-inline' https://js.stripe.com";
   const frameOrigins = new Set(DEFAULT_FRAME_ORIGINS);
   for (const origin of options.frameOrigins ?? []) {
     const normalized = frameOrigin(origin, options.allowInsecureFrameOrigins === true);
@@ -59,7 +61,7 @@ export function securityHeaders(options: SecurityHeaderOptions = {}): Record<str
     // without https: the storefront would render broken product images.
     "img-src 'self' data: blob: https:",
     "font-src 'self' data:",
-    "connect-src 'self'",
+    "connect-src 'self' https://api.stripe.com",
     `frame-src 'self' ${[...frameOrigins].join(" ")}`,
     `frame-ancestors ${options.frameAncestors ?? "'none'"}`,
     "base-uri 'self'",
@@ -71,7 +73,7 @@ export function securityHeaders(options: SecurityHeaderOptions = {}): Record<str
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "X-Frame-Options": "DENY",
-    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Permissions-Policy": 'camera=(), microphone=(), geolocation=(), payment=(self "https://js.stripe.com")',
   };
 }
 
