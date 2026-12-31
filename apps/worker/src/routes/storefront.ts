@@ -375,7 +375,7 @@ storefrontRoutes.post("/checkout", async (c) => {
         if (!snapshot) throw new Error("Order detail is unavailable.");
         const successUrl = paymentMethod === "paypal"
           ? `${runtime.origin}/api/payments/paypal/return?access=${encodeURIComponent(created.accessToken)}`
-          : `${runtime.origin}/orders/${created.accessToken}`;
+          : `${runtime.origin}/orders/${created.accessToken}?payment=success`;
         const result = await paymentPlugin.createCheckout({
           order: snapshot,
           baseUrl: runtime.origin,
@@ -397,7 +397,7 @@ storefrontRoutes.post("/checkout", async (c) => {
           );
           redirectUrl = result.url;
         } else {
-          redirectUrl = `${created.redirectUrl}?payment=error`;
+          throw new Error(`Payment provider ${paymentMethod} returned ${result.type} instead of redirect.`);
         }
       } catch (providerError) {
         console.error(JSON.stringify({
