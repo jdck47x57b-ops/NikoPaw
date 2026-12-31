@@ -272,6 +272,9 @@ p { margin: 0 0 1em; }
 .tk-radio span { color: var(--tk-muted); font-size: .8rem; }
 .tk-checkout-section { margin-bottom: 30px; }
 .tk-checkout-section h2 { font-size: 1.2rem; margin-bottom: 12px; }
+.tk-stripe-box { border: 1px solid var(--tk-border); background: var(--tk-surface); padding: 16px; border-radius: var(--tk-radius); margin-top: 12px; display: grid; gap: 14px; }
+.tk-checkbox { display: flex; gap: 8px; align-items: center; font-size: .86rem; cursor: pointer; }
+.tk-checkbox input { width: auto; min-height: 0; }
 .tk-order-line { display: flex; justify-content: space-between; gap: 14px; font-size: .88rem; }
 .tk-order-lines { display: grid; gap: 10px; }
 .tk-notice { border: 1px solid var(--tk-border); background: var(--tk-surface); padding: 14px 16px; border-radius: var(--tk-radius); margin-bottom: 18px; font-size: .88rem; }
@@ -816,7 +819,6 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
       const mainImage = data.images[0]?.url ?? product.imageUrl;
       const compare = product.compareAtPriceCents && product.compareAtPriceCents > product.priceCents
         ? `<s>${formatMoney(product.compareAtPriceCents, product.currency)}</s>` : "";
-      const category = data.related.length > 0 ? null : null;
       const variantField = data.variants.length > 0
         ? `<div class="tk-field"><label for="variant">Option</label><select id="variant" data-variant-select>${data.variants.map((variant) =>
           `<option value="${escapeAttr(variant.id)}"${variant.stock <= 0 ? " disabled" : ""}>${escapeHtml(variant.title)} — ${formatMoney(variant.priceCents, product.currency)}</option>`).join("")}</select></div>`
@@ -892,14 +894,154 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
 
     renderCheckout(ctx, data) {
       const values = data.values ?? {};
+      const selectedMethod = values.paymentMethod ?? data.paymentMethods[0]?.id ?? "";
       const shippingOptions = data.shippingRates.map((rate) => `
         <label class="tk-radio"><input type="radio" name="shippingRateId" value="${escapeAttr(rate.id)}"${rate.id === values.shippingRateId ? " checked" : ""} required>
         <span><strong>${escapeHtml(rate.name)}</strong><span>${rate.priceCents === 0 ? "Free" : formatMoney(rate.priceCents, data.cart.currency)}</span></span></label>`).join("");
       const paymentOptions = data.paymentMethods.map((method) => `
-        <label class="tk-radio"><input type="radio" name="paymentMethod" value="${escapeAttr(method.id)}"${method.id === (values.paymentMethod ?? data.paymentMethods[0]?.id) ? " checked" : ""} required>
+        <label class="tk-radio"><input type="radio" name="paymentMethod" value="${escapeAttr(method.id)}"${method.id === selectedMethod ? " checked" : ""} required>
         <span><strong>${escapeHtml(method.name)}</strong><span>${escapeHtml(method.description)}</span></span></label>`).join("");
       const countries = data.countries.map((country) =>
         `<option value="${escapeAttr(country.code)}"${(values.country ?? "US") === country.code ? " selected" : ""}>${escapeHtml(country.name)}</option>`).join("");
+      const hasStripe = data.paymentMethods.some((m) => m.id === "stripe");
+      const stripeBox = hasStripe ? `
+        <div id="tk-stripe-elements-box" class="tk-stripe-box"${selectedMethod === "stripe" ? "" : ' style="display:none"'}>
+          <div id="tk-stripe-express-checkout"></div>
+          <div id="tk-stripe-payment-element"></div>
+          <label class="tk-checkbox">
+            <input type="checkbox" id="tk-billing-same" checked>
+            <span>Billing address is the same as shipping address</span>
+          </label>
+          <div id="tk-stripe-errors" class="tk-error" style="font-size:.84rem" role="alert"></div>
+        </div>` : "";
+      const stripeScript = hasStripe ? `
+        <script>
+        (function () {
+          var form = document.querySelector("form.tk-checkout");
+          if (!form) return;
+          var box = document.getElementById("tk-stripe-elements-box");
+          var errEl = document.getElementById("tk-stripe-errors");
+          var submitBtn = form.querySelector('button[type="submit"]');
+          var stripeInstance = null, elementsInstance = null, mounted = false, intentState = null;
+
+          function currentMethod() {
+            var checked = form.querySelector('input[name="paymentMethod"]:checked');
+            return checked ? checked.value : "";
+          }
+          function syncBox() {
+            if (!box) return;
+            box.style.display = currentMethod() === "stripe" ? "grid" : "none";
+          }
+          form.addEventListener("change", syncBox);
+          syncBox();
+
+          function loadStripeJs(cb) {
+            if (window.Stripe) return cb();
+            var s = document.createElement("script");
+            s.src = "https://js.stripe.com/v3/";
+            s.async = true;
+            s.onload = cb;
+            s.onerror = function () { if (errEl) errEl.textContent = "Failed to load Stripe."; };
+            document.head.appendChild(s);
+          }
+
+          function payloadFromForm() {
+            var fd = new FormData(form);
+            var out = {};
+            fd.forEach(function (v, k) { if (typeof v === "string") out[k] = v; });
+            return out;
+          }
+
+          function billingDetails() {
+            var same = document.getElementById("tk-billing-same");
+            if (!same || !same.checked) return undefined;
+            var d = payloadFromForm();
+            return {
+              name: d.name || undefined,
+              email: d.email || undefined,
+              phone: d.phone || undefined,
+              address: {
+                line1: d.line1 || undefined,
+                line2: d.line2 || undefined,
+                city: d.city || undefined,
+                state: d.state || undefined,
+                postal_code: d.postalCode || undefined,
+                country: d.country || "US"
+              }
+            };
+          }
+
+          form.addEventListener("submit", function (e) {
+            if (currentMethod() !== "stripe") return;
+            e.preventDefault();
+            if (errEl) errEl.textContent = "";
+            if (submitBtn) { submitBtn.disabled = true; submitBtn.setAttribute("aria-busy", "true"); }
+
+            var run = function () {
+              if (!intentState) {
+                fetch("/api/payments/stripe/intent", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(payloadFromForm())
+                })
+                .then(function (r) { return r.json(); })
+                .then(function (res) {
+                  if (!res || !res.ok || !res.clientSecret || !res.publishableKey) {
+                    throw new Error((res && res.error) || "Could not start Stripe payment.");
+                  }
+                  intentState = res;
+                  stripeInstance = window.Stripe(res.publishableKey);
+                  elementsInstance = stripeInstance.elements({ clientSecret: res.clientSecret });
+                  if (!mounted) {
+                    var express = elementsInstance.create("expressCheckout");
+                    express.mount("#tk-stripe-express-checkout");
+                    express.on("confirm", function () {
+                      var bd = billingDetails();
+                      stripeInstance.confirmPayment({
+                        elements: elementsInstance,
+                        clientSecret: res.clientSecret,
+                        confirmParams: {
+                          return_url: res.returnUrl + "?payment=success",
+                          payment_method_data: bd ? { billing_details: bd } : undefined
+                        }
+                      }).then(function (out) {
+                        if (out.error && errEl) errEl.textContent = out.error.message || "Payment failed.";
+                      });
+                    });
+                    var paymentEl = elementsInstance.create("payment");
+                    paymentEl.mount("#tk-stripe-payment-element");
+                    mounted = true;
+                  }
+                  if (submitBtn) { submitBtn.disabled = false; submitBtn.removeAttribute("aria-busy"); submitBtn.textContent = "Pay now"; }
+                })
+                .catch(function (err) {
+                  if (errEl) errEl.textContent = err.message || "Payment error.";
+                  if (submitBtn) { submitBtn.disabled = false; submitBtn.removeAttribute("aria-busy"); }
+                });
+                return;
+              }
+
+              var bd = billingDetails();
+              stripeInstance.confirmPayment({
+                elements: elementsInstance,
+                clientSecret: intentState.clientSecret,
+                confirmParams: {
+                  return_url: intentState.returnUrl + "?payment=success",
+                  payment_method_data: bd ? { billing_details: bd } : undefined
+                }
+              }).then(function (out) {
+                if (out.error) {
+                  if (errEl) errEl.textContent = out.error.message || "Payment failed.";
+                  if (submitBtn) { submitBtn.disabled = false; submitBtn.removeAttribute("aria-busy"); }
+                }
+              });
+            };
+
+            loadStripeJs(run);
+          });
+        })();
+        </script>` : "";
+
       return layout(ctx, `<div class="tk-section"><div class="tk-container">
         <h1>Checkout</h1>
         ${data.error ? `<div class="tk-notice tk-notice--error">${escapeHtml(data.error)}</div>` : ""}
@@ -923,7 +1065,7 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
               </div>
             </section>
             <section class="tk-checkout-section"><h2>Shipping method</h2><div class="tk-radio-list">${shippingOptions}</div></section>
-            <section class="tk-checkout-section"><h2>Payment</h2><div class="tk-radio-list">${paymentOptions}</div></section>
+            <section class="tk-checkout-section"><h2>Payment</h2><div class="tk-radio-list">${paymentOptions}</div>${stripeBox}</section>
             <section class="tk-checkout-section"><h2>Notes</h2>
               <div class="tk-field"><label for="customerNote">Order note (optional)</label><textarea id="customerNote" name="customerNote">${escapeHtml(values.customerNote ?? "")}</textarea></div>
               <input type="hidden" name="couponCode" value="${escapeAttr(data.cart.couponCode ?? "")}">
@@ -948,6 +1090,7 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
             <div class="tk-summary-row tk-summary-row--total"><span>Total</span><span>${formatMoney(data.cart.totalCents, data.cart.currency)}</span></div>
           </aside>
         </form>
+        ${stripeScript}
       </div></div>`);
     },
 

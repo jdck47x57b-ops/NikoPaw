@@ -37,6 +37,13 @@ import { orderSnapshot, retryPayment } from "./payments";
 
 export const storefrontRoutes = new Hono<AppContext>();
 
+type StripeIntentCheckoutResult = {
+  type: "client_secret";
+  clientSecret: string;
+  publishableKey?: string;
+  providerTransactionId?: string;
+};
+
 function cacheControl(page: StorefrontPage): string {
   if (page.noIndex || page.status >= 400) return "no-store";
   return "private, max-age=0, must-revalidate";
@@ -143,6 +150,103 @@ storefrontRoutes.get("/checkout", async (c) => {
   return sendPage(c, result.page, runtime);
 });
 
+storefrontRoutes.post("/api/payments/stripe/intent", async (c) => {
+  const runtime = await loadStorefrontRuntime(c);
+  const rawBody = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!rawBody) {
+    return c.json({ ok: false, error: "Invalid JSON payload." }, 400);
+  }
+  const values: Record<string, string> = {};
+  for (const [key, value] of Object.entries(rawBody)) {
+    if (typeof value === "string") values[key] = value;
+  }
+  values.paymentMethod = "stripe";
+
+  const parsed = checkoutSchema.safeParse(values);
+  if (!parsed.success) {
+    return c.json({ ok: false, error: parsed.error.issues[0]?.message ?? "Please check the checkout form." }, 400);
+  }
+  if (!(await isPaymentMethodEnabled(runtime.db, "stripe"))) {
+    return c.json({ ok: false, error: "Stripe is not enabled." }, 400);
+  }
+  const paymentPlugin = await resolvePaymentPlugin(runtime.db, c.env.APP_MASTER_KEY, "stripe");
+  if (!paymentPlugin) {
+    return c.json({ ok: false, error: "Stripe plugin is not available." }, 400);
+  }
+  const paymentConfig = await loadPaymentRuntimeConfig(runtime.db, "stripe", c.env.APP_MASTER_KEY);
+  const validation = await paymentPlugin.validateConfig(paymentConfig);
+  if (!validation.ok) {
+    return c.json({ ok: false, error: validation.errors?.join(" ") ?? "Stripe is not configured." }, 400);
+  }
+
+  try {
+    const token = cartTokenFromRequest(c.req.raw);
+    const { cart, newToken } = await getOrCreateCart(runtime.db, token, runtime.store.currency);
+    if (newToken) setCartCookie(c, newToken);
+
+    const created = await createOrderFromCart({
+      db: runtime.db,
+      cart,
+      input: parsed.data,
+      masterKey: c.env.APP_MASTER_KEY,
+      ip: c.req.header("cf-connecting-ip") ?? null,
+      userAgent: c.req.header("user-agent") ?? null,
+    });
+    clearCartCookie(c);
+
+    try {
+      await notifyOrderEvent(c, "order.placed", created.order.id);
+    } catch (emailError) {
+      console.error(JSON.stringify({
+        level: "error",
+        scope: "order_email",
+        message: emailError instanceof Error ? emailError.message : String(emailError),
+      }));
+    }
+
+    const detail = await getOrderDetail(runtime.db, created.order.id);
+    const snapshot = orderSnapshot(detail);
+    if (!snapshot) throw new Error("Order detail is unavailable.");
+
+    const result = await paymentPlugin.createCheckout({
+      order: snapshot,
+      baseUrl: runtime.origin,
+      successUrl: `${runtime.origin}/orders/${created.accessToken}`,
+      cancelUrl: `${runtime.origin}/orders/${created.accessToken}`,
+      config: paymentConfig,
+      request: c.req.raw,
+    }) as unknown as StripeIntentCheckoutResult;
+
+    if (result.type !== "client_secret" || !result.clientSecret) {
+      throw new Error("Stripe did not return a client secret.");
+    }
+
+    const now = nowIso();
+    await runtime.db.run(
+      `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
+         provider_status, metadata_json, created_at, updated_at, paid_at)
+       VALUES (?, ?, 'stripe', ?, 'pending', ?, ?, 'intent_created', '{}', ?, ?, NULL)`,
+      [
+        newId("txn"), created.order.id, result.providerTransactionId ?? null,
+        created.order.total_cents, created.order.currency, now, now,
+      ],
+    );
+
+    return c.json({
+      ok: true,
+      orderId: created.order.id,
+      orderNumber: created.order.order_number,
+      accessToken: created.accessToken,
+      returnUrl: `${runtime.origin}/orders/${created.accessToken}`,
+      clientSecret: result.clientSecret,
+      publishableKey: result.publishableKey ?? paymentConfig.publishableKey ?? "",
+    });
+  } catch (error) {
+    const message = error instanceof HttpError ? error.message : "Could not initialize Stripe payment.";
+    return c.json({ ok: false, error: message }, 400);
+  }
+});
+
 storefrontRoutes.post("/checkout", async (c) => {
   const runtime = await loadStorefrontRuntime(c);
   const form = await c.req.raw.formData();
@@ -233,6 +337,7 @@ storefrontRoutes.post("/checkout", async (c) => {
           config: paymentConfig,
           request: c.req.raw,
         });
+        const intentResult = result as unknown as StripeIntentCheckoutResult;
         if (result.type === "redirect") {
           const now = nowIso();
           await runtime.db.run(
@@ -245,6 +350,18 @@ storefrontRoutes.post("/checkout", async (c) => {
             ],
           );
           redirectUrl = result.url;
+        } else if (intentResult.type === "client_secret") {
+          const now = nowIso();
+          await runtime.db.run(
+            `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
+               provider_status, metadata_json, created_at, updated_at, paid_at)
+             VALUES (?, ?, ?, ?, 'pending', ?, ?, 'intent_created', '{}', ?, ?, NULL)`,
+            [
+              newId("txn"), created.order.id, paymentMethod, intentResult.providerTransactionId ?? null,
+              created.order.total_cents, created.order.currency, now, now,
+            ],
+          );
+          redirectUrl = `${created.redirectUrl}?payment=pending`;
         } else {
           redirectUrl = `${created.redirectUrl}?payment=pending`;
         }
