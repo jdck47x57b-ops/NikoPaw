@@ -18,7 +18,7 @@ export const manifest = {
   version: "1.0.0",
   apiVersion: "1",
   type: "payment" as const,
-  description: "Stripe Payment Element & Express Checkout with signed webhooks and idempotent payment events.",
+  description: "Stripe Checkout hosted payment page with signed webhooks and idempotent payment events.",
   capabilities: ["payment.checkout", "payment.webhook", "payment.refund"],
   permissions: ["orders:read", "orders:mark-paid", "payments:refund"],
   dependencies: [],
@@ -99,24 +99,24 @@ class StripePaymentPlugin implements PaymentPlugin {
   async createCheckout(input: CheckoutInput): Promise<CheckoutResult> {
     const { order, config } = input;
     if (!config.secretKey) throw new Error("Stripe is not configured.");
+    const join = (url: string) => `${url}${url.includes("?") ? "&" : "?"}session_id={CHECKOUT_SESSION_ID}`;
     const params = new URLSearchParams();
-    params.set("amount", String(order.totalCents));
-    params.set("currency", order.currency.toLowerCase());
-    params.set("automatic_payment_methods[enabled]", "true");
-    params.set("receipt_email", order.email);
-    params.set("description", `Order ${order.orderNumber}`);
+    params.set("mode", "payment");
+    params.set("success_url", join(input.successUrl));
+    params.set("cancel_url", input.cancelUrl);
+    params.set("client_reference_id", order.id);
+    params.set("customer_email", order.email);
     params.set("metadata[order_id]", order.id);
     params.set("metadata[order_number]", order.orderNumber);
-    const body = await stripeForm("/v1/payment_intents", config.secretKey, params, `pi-${order.id}`);
+    params.set("line_items[0][quantity]", "1");
+    params.set("line_items[0][price_data][currency]", order.currency.toLowerCase());
+    params.set("line_items[0][price_data][unit_amount]", String(order.totalCents));
+    params.set("line_items[0][price_data][product_data][name]", `Order ${order.orderNumber}`);
+    const body = await stripeForm("/v1/checkout/sessions", config.secretKey, params, `checkout-${order.id}`);
+    const url = typeof body.url === "string" ? body.url : "";
     const id = typeof body.id === "string" ? body.id : "";
-    const clientSecret = typeof body.client_secret === "string" ? body.client_secret : "";
-    if (!id || !clientSecret) throw new Error("Stripe did not return a PaymentIntent client_secret.");
-    return {
-      type: "client_secret",
-      clientSecret,
-      publishableKey: config.publishableKey ?? "",
-      providerTransactionId: id,
-    } as unknown as CheckoutResult;
+    if (!url || !id) throw new Error("Stripe did not return a checkout URL.");
+    return { type: "redirect", url, providerTransactionId: id };
   }
 
   async verifyWebhook(request: Request, config: PaymentConfig): Promise<PaymentEvent> {
@@ -137,25 +137,10 @@ class StripePaymentPlugin implements PaymentPlugin {
     const amount = Number(object.amount_total ?? object.amount ?? 0);
     const currency = String(object.currency ?? "usd").toUpperCase();
     const providerOrderId = typeof object.id === "string" ? object.id : null;
-    const paymentIntent = type === "payment_intent.succeeded" || type === "payment_intent.payment_failed"
-      ? providerOrderId
-      : typeof object.payment_intent === "string"
-        ? object.payment_intent
-        : (object.payment_intent as { id?: string } | undefined)?.id ?? null;
+    const paymentIntent = typeof object.payment_intent === "string"
+      ? object.payment_intent
+      : (object.payment_intent as { id?: string } | undefined)?.id ?? null;
 
-    if (type === "payment_intent.succeeded") {
-      return {
-        eventId,
-        type: "payment.succeeded",
-        orderId,
-        providerOrderId,
-        providerTransactionId: paymentIntent,
-        amountCents: amount,
-        currency,
-        rawType: type,
-        statusDetail: String(object.status ?? "succeeded"),
-      };
-    }
     if (type === "checkout.session.async_payment_succeeded" || type === "checkout.session.completed") {
       const paid = type === "checkout.session.async_payment_succeeded" || object.payment_status === "paid";
       return {
@@ -200,6 +185,7 @@ class StripePaymentPlugin implements PaymentPlugin {
         providerTransactionId: paymentIntent,
         providerRefundId: latestRefund?.id ?? null,
         refundAmountCents: typeof latestRefund?.amount === "number" ? latestRefund.amount : undefined,
+        // Stripe reports the cumulative refunded amount on the charge.
         refundedTotalCents: refunded,
         amountCents: refunded,
         currency,
@@ -218,28 +204,17 @@ class StripePaymentPlugin implements PaymentPlugin {
     };
   }
 
-  async getPaymentStatus(intentOrSessionId: string, config: PaymentConfig): Promise<PaymentStatus> {
+  async getPaymentStatus(sessionId: string, config: PaymentConfig): Promise<PaymentStatus> {
     if (!config.secretKey) throw new Error("Stripe is not configured.");
-    const path = intentOrSessionId.startsWith("pi_")
-      ? `/v1/payment_intents/${encodeURIComponent(intentOrSessionId)}`
-      : `/v1/checkout/sessions/${encodeURIComponent(intentOrSessionId)}`;
-    const response = await fetch(`${STRIPE_API}${path}`, {
+    const response = await fetch(`${STRIPE_API}/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
       headers: { Authorization: `Bearer ${config.secretKey}` },
     });
-    if (!response.ok) throw new Error(`Stripe lookup failed (${response.status}).`);
-    const body = (await response.json()) as {
-      status?: string;
-      payment_status?: string;
-      amount?: number;
-      amount_received?: number;
-      amount_total?: number;
-      currency?: string;
-    };
-    const paid = body.status === "succeeded" || body.payment_status === "paid";
+    if (!response.ok) throw new Error(`Stripe session lookup failed (${response.status}).`);
+    const body = (await response.json()) as { payment_status?: string; amount_total?: number; currency?: string };
     return {
-      paid,
-      status: body.status ?? body.payment_status ?? "unknown",
-      amountCents: body.amount_received ?? body.amount_total ?? body.amount ?? 0,
+      paid: body.payment_status === "paid",
+      status: body.payment_status ?? "unknown",
+      amountCents: body.amount_total ?? 0,
       currency: (body.currency ?? "usd").toUpperCase(),
     };
   }
