@@ -293,6 +293,8 @@ p { margin: 0 0 1em; }
 .tk-footer--statement .tk-footer-brand { font-family: var(--tk-heading-font); font-size: clamp(2rem, 6vw, 4rem); }
 .tk-footer-bottom { display: flex; justify-content: space-between; gap: 14px; flex-wrap: wrap; border-top: 1px solid var(--tk-border); margin-top: 36px; padding-top: 18px; font-size: .74rem; color: var(--tk-muted); }
 .tk-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+/* CartBase storefront quality layer: accessible controls, responsive navigation and
+   conversion-focused mobile layouts shared by every theme built with createTheme. */
 :focus-visible { outline: 2px solid var(--tk-accent); outline-offset: 3px; }
 button, input, select, textarea { font: inherit; }
 button:disabled, .tk-btn:disabled { opacity: .48; cursor: not-allowed; }
@@ -485,6 +487,7 @@ button:disabled, .tk-btn:disabled { opacity: .48; cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
 `;
 
 export function createTheme(config: ThemeKitConfig): ThemeDefinition {
