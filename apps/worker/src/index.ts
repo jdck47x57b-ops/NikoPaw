@@ -26,7 +26,7 @@ app.use("*", async (c, next) => {
   await next();
   const defaults = securityHeaders({
     allowInlineStyles: true,
-    allowInlineScripts: true,
+    allowInlineScripts: false,
   });
   for (const [key, value] of Object.entries(defaults)) {
     // Do not overwrite route-specific policies (e.g. the sandboxed media CSP).
@@ -144,7 +144,7 @@ async function serveAdminShell(c: Context<AppContext>): Promise<Response> {
     headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
     const security = securityHeaders({
       allowInlineStyles: true,
-      allowInlineScripts: true,
+      allowInlineScripts: false,
       frameOrigins,
       allowInsecureFrameOrigins: insecurePluginsAllowed(c.env),
     });
