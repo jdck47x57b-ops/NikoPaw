@@ -136,6 +136,12 @@ storefrontRoutes.get("/cart", async (c) => {
   return sendPage(c, result.page, runtime);
 });
 
+storefrontRoutes.get("/api/payments/stripe/config", async (c) => {
+  const runtime = await loadStorefrontRuntime(c);
+  const config = await loadPaymentRuntimeConfig(runtime.db, "stripe", c.env.APP_MASTER_KEY);
+  return c.json({ publishableKey: config.publishableKey ?? "" });
+});
+
 storefrontRoutes.get("/checkout", async (c) => {
   const { storefront, runtime, token } = await storefrontFor(c);
   const result = await storefront.checkoutView(token);
@@ -145,6 +151,7 @@ storefrontRoutes.get("/checkout", async (c) => {
 
 storefrontRoutes.post("/checkout", async (c) => {
   const runtime = await loadStorefrontRuntime(c);
+  const isAjax = c.req.header("accept")?.includes("application/json");
   const form = await c.req.raw.formData();
   const values: Record<string, string> = {};
   for (const [key, value] of form.entries()) {
@@ -155,12 +162,15 @@ storefrontRoutes.post("/checkout", async (c) => {
   const { storefront } = await storefrontFor(c);
   if (!parsed.success) {
     const message = parsed.error.issues[0]?.message ?? "Please check the checkout form.";
+    if (isAjax) return c.json({ ok: false, error: message }, 400);
     const result = await storefront.checkoutView(token, values, message);
     if (result.newToken) setCartCookie(c, result.newToken);
     return sendPage(c, { ...result.page, status: 400 }, runtime);
   }
   if (!(await isPaymentMethodEnabled(runtime.db, parsed.data.paymentMethod))) {
-    const result = await storefront.checkoutView(token, values, "The selected payment method is not available.");
+    const message = "The selected payment method is not available.";
+    if (isAjax) return c.json({ ok: false, error: message }, 400);
+    const result = await storefront.checkoutView(token, values, message);
     return sendPage(c, { ...result.page, status: 400 }, runtime);
   }
 
@@ -171,17 +181,17 @@ storefrontRoutes.post("/checkout", async (c) => {
   let paymentConfig: Record<string, string> = {};
   if (paymentMethod !== "manual") {
     if (!paymentPlugin) {
-      const result = await storefront.checkoutView(token, values, "The selected payment provider is not bundled in this build.");
+      const message = "The selected payment provider is not bundled in this build.";
+      if (isAjax) return c.json({ ok: false, error: message }, 400);
+      const result = await storefront.checkoutView(token, values, message);
       return sendPage(c, { ...result.page, status: 400 }, runtime);
     }
     paymentConfig = await loadPaymentRuntimeConfig(runtime.db, paymentMethod, c.env.APP_MASTER_KEY);
     const validation = await paymentPlugin.validateConfig(paymentConfig);
     if (!validation.ok) {
-      const result = await storefront.checkoutView(
-        token,
-        values,
-        `Payment is not configured correctly: ${validation.errors?.join(" ") ?? "check the provider settings."}`,
-      );
+      const message = `Payment is not configured correctly: ${validation.errors?.join(" ") ?? "check the provider settings."}`;
+      if (isAjax) return c.json({ ok: false, error: message }, 400);
+      const result = await storefront.checkoutView(token, values, message);
       return sendPage(c, { ...result.page, status: 400 }, runtime);
     }
   }
@@ -233,7 +243,27 @@ storefrontRoutes.post("/checkout", async (c) => {
           config: paymentConfig,
           request: c.req.raw,
         });
-        if (result.type === "redirect") {
+        if (result.type === "client_secret" || (result as unknown as { clientSecret?: string }).clientSecret) {
+          const r = result as unknown as { clientSecret: string; publishableKey: string; providerTransactionId?: string };
+          const now = nowIso();
+          await runtime.db.run(
+            `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
+               provider_status, metadata_json, created_at, updated_at, paid_at)
+             VALUES (?, ?, ?, ?, 'pending', ?, ?, 'payment_intent_created', '{}', ?, ?, NULL)`,
+            [
+              newId("txn"), created.order.id, paymentMethod, r.providerTransactionId ?? null,
+              created.order.total_cents, created.order.currency, now, now,
+            ],
+          );
+          if (isAjax) {
+            return c.json({
+              ok: true,
+              clientSecret: r.clientSecret,
+              publishableKey: r.publishableKey,
+              returnUrl: `${runtime.origin}/orders/${created.accessToken}?payment=success`,
+            });
+          }
+        } else if (result.type === "redirect") {
           const now = nowIso();
           await runtime.db.run(
             `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
@@ -255,8 +285,14 @@ storefrontRoutes.post("/checkout", async (c) => {
           plugin: paymentMethod,
           message: providerError instanceof Error ? providerError.message : String(providerError),
         }));
+        if (isAjax) {
+          return c.json({ ok: false, error: providerError instanceof Error ? providerError.message : "Payment failed." }, 400);
+        }
         redirectUrl = `${created.redirectUrl}?payment=error`;
       }
+    }
+    if (isAjax) {
+      return c.json({ ok: true, redirectUrl });
     }
     return c.redirect(redirectUrl, 303);
   } catch (error) {
@@ -264,6 +300,7 @@ storefrontRoutes.post("/checkout", async (c) => {
     if (!(error instanceof HttpError)) {
       console.error(JSON.stringify({ level: "error", message: error instanceof Error ? error.message : String(error) }));
     }
+    if (isAjax) return c.json({ ok: false, error: message }, 400);
     const result = await storefront.checkoutView(token, values, message);
     if (result.newToken) setCartCookie(c, result.newToken);
     return sendPage(c, { ...result.page, status: 400 }, runtime);
